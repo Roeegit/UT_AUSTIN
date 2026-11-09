@@ -137,6 +137,8 @@ class GraderOutput(BaseModel):
     promptInjectionFlag: bool
     academicDishonestyReasoning: str
     oralDefenseScore: int
+    solutionUnderstandingScore: Optional[int] = Field(default=None)
+    deltaUnderstandingScore: Optional[int] = Field(default=None)
     studentFeedback: str
     professorReport: str
 
@@ -526,6 +528,9 @@ def call_agent(
                     if not block.input:
                         print(f"[!] {current_model} returned empty tool input — trying fallback...")
                         continue
+
+                    if tool["name"] != "submit_examiner_output":
+                        return response.content, block.id, block.input, current_model
 
                     # --- 1. AGGRESSIVE MECHANICAL RECOVERY ---
                     recovered_payload = {}
@@ -964,6 +969,8 @@ def call_grader(
             "promptInjectionFlag": False,
             "academicDishonestyReasoning": "",
             "oralDefenseScore": 50,
+            "solutionUnderstandingScore": 50,
+            "deltaUnderstandingScore": 50,
             "professorReport": f"Grader error: {e}",
         }
         model_used = "error"
@@ -975,16 +982,25 @@ def call_grader(
 # Phase 3: Mechanical grade combination (no LLM)
 # ---------------------------------------------------------------------------
 
-def compute_final_grade(oral_score: int, static_code_score: int) -> dict:
+def compute_final_grade(
+    oral_score: int,
+    static_code_score: int,
+    solution_score: Optional[int] = None,
+    delta_score: Optional[int] = None,
+) -> dict:
     """
     Combines oral defense score and static code quality into a final grade.
-    Formula: 75% oral defense + 25% static code quality.
     """
     final_grade = round(1.0 * oral_score + 0.0 * static_code_score)
 
-    return {
+    res = {
         "formula":                "round(1.0 * oralDefenseScore + 0.0 * staticCodeQualityScore)",
         "oralDefenseScore":       oral_score,
         "staticCodeQualityScore": static_code_score,
         "finalWeightedGrade":     final_grade,
     }
+    if solution_score is not None:
+        res["solutionUnderstandingScore"] = solution_score
+    if delta_score is not None:
+        res["deltaUnderstandingScore"] = delta_score
+    return res

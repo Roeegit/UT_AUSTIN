@@ -4,14 +4,9 @@ import MarkdownViewer from "./MarkdownViewer";
 import type { ExamAction } from "@/lib/types";
 import type { SubmissionKind } from "@/lib/courseStrings";
 
-// A transcribed maths submission is prose + LaTeX, not source code — Monaco shows it as raw
-// `$$…$$` in mangled bidirectional text, which a student cannot read.
-//
-// Gated on submission_kind as well as the extension, deliberately: a code course's README.md
-// is full of fenced code blocks that render worse line-by-line than they do in Monaco, and
-// changing how a running course displays its files is not worth the incidental gain.
-const useMarkdown = (filename: string, kind: SubmissionKind) =>
-  kind === "solution" && filename.toLowerCase().endsWith(".md");
+// Modified to render ANY .md file with MarkdownViewer (so problem descriptions look clean)
+const useMarkdown = (filename: string) =>
+  filename.toLowerCase().endsWith(".md");
 
 interface CodePanelProps {
   files: Record<string, string>;
@@ -58,7 +53,7 @@ export default function CodePanel({
       {/* Code viewer */}
       {currentFile ? (
         <div className="flex-1 min-h-0 overflow-hidden" dir="ltr">
-          {useMarkdown(currentFile, submissionKind) ? (
+          {useMarkdown(currentFile) ? (
             <MarkdownViewer
               content={code}
               highlightCodeLine={highlightCodeLine}

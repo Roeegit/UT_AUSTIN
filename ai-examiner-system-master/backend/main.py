@@ -181,6 +181,9 @@ _admin_cache: dict[str, dict[str, dict]] = {}
 # on expiry is one fresh GCS read (~seconds) for the request that triggers it.
 _ADMIN_CACHE_TTL = int(os.environ.get("ADMIN_CACHE_TTL_SECONDS", "120"))
 
+# In-memory cache for dynamic UT Austin question pools
+_session_question_pools: dict[str, list] = {}
+
 
 def _cache_get(assignment: str, endpoint: str):
     with _admin_cache_lock:
@@ -954,8 +957,10 @@ def run_grader_background(session_id: str) -> None:
 
         # ── Phase 3: Mechanical grade ────────────────────────────────────────
         oral_score   = grader_json.get("oralDefenseScore", 50)
+        sol_score    = grader_json.get("solutionUnderstandingScore")
+        delta_score  = grader_json.get("deltaUnderstandingScore")
         static_score = code_review_json.get("staticCodeQualityScore", 50)
-        grading_breakdown = compute_final_grade(oral_score, static_score)
+        grading_breakdown = compute_final_grade(oral_score, static_score, sol_score, delta_score)
 
         # ── Phase 2: Fetch id.txt from repo ────────────────────────────────────
         id_content, id_error = fetch_id_file(
@@ -1342,80 +1347,180 @@ def start_exam(
     if assignment_readme:
         student_files = {"README.md": assignment_readme, **student_files}
 
+    # # --- UT AUSTIN DYNAMIC GENERATION BYPASS ---
+    # if assignment_name == "austin-a":
+    #     local_dir = os.environ.get("LOCAL_SUBMISSIONS_DIR", "")
+    #     student_dir = os.path.join(local_dir, github_username)
+    #     print(f"[DEBUG] local_dir: {local_dir!r}")
+    #     print(f"[DEBUG] looking in: {student_dir!r}")
+    #     try:
+    #         import glob
+            
+    #         # 1. Dynamically find the files regardless of extension (.java, .cpp, etc.)
+    #         failed_paths = glob.glob(os.path.join(student_dir, "failed.*"))
+    #         accepted_paths = glob.glob(os.path.join(student_dir, "accepted.*"))
+            
+    #         if not failed_paths or not accepted_paths:
+    #             raise FileNotFoundError(f"Missing failed.* or accepted.* in {student_dir}")
+                
+    #         failed_path = failed_paths[0]
+    #         accepted_path = accepted_paths[0]
+            
+    #         failed_filename = os.path.basename(failed_path)
+    #         accepted_filename = os.path.basename(accepted_path)
+
+    #         with open(failed_path, "r", encoding="utf-8") as f:
+    #             failed_code = f.read()
+    #         with open(accepted_path, "r", encoding="utf-8") as f:
+    #             accepted_code = f.read()
+
+    #         # 2. Assign the dynamic filenames to the frontend viewer
+    #         student_files = {failed_filename: failed_code, accepted_filename: accepted_code}
+    #         if assignment_readme:
+    #             student_files["README.md"] = assignment_readme
+
+    #         from delta_generator_ut import generate_delta_pool
+    #         print(f"[start] Generating dynamic question pool for {github_username}...")
+
+    #         # 3. Pass the actual filenames into the generator 
+    #         _raw_pool = generate_delta_pool(
+    #             failed_filename, failed_code, 
+    #             accepted_filename, accepted_code, 
+    #             assignment_readme
+    #         )
+            
+    #         import json
+    #         import re
+
+    #         # 1. If it's a string, aggressively extract the JSON structure
+    #         if isinstance(_raw_pool, str):
+    #             _match = re.search(r'(\{.*\}|\[.*\])', _raw_pool, re.DOTALL)
+    #             if _match:
+    #                 try:
+    #                     _raw_pool = json.loads(_match.group(1))
+    #                 except Exception:
+    #                     pass
+            
+    #         # 2. If it parsed into a dictionary (e.g., {"questions": [...]}), extract the list
+    #         if isinstance(_raw_pool, dict):
+    #             for val in _raw_pool.values():
+    #                 if isinstance(val, list):
+    #                     _raw_pool = val
+    #                     break
+    #             else:
+    #                 _raw_pool = [_raw_pool]
+            
+    #         # 3. Enforce the final contract for QuestionPicker (List[Dict])
+    #         if not isinstance(_raw_pool, list):
+    #             _raw_pool = []
+    #         question_pool = [q for q in _raw_pool if isinstance(q, dict)]
+
+    #     except Exception as e:
+    #         import traceback
+    #         traceback.print_exc()
+    #         raise HTTPException(status_code=500, detail=f"Failed to generate delta pool: {e}")  
+    # # --- END BYPASS ---
+
     # --- UT AUSTIN DYNAMIC GENERATION BYPASS ---
     if assignment_name == "austin-a":
         local_dir = os.environ.get("LOCAL_SUBMISSIONS_DIR", "")
         student_dir = os.path.join(local_dir, github_username)
-        print(f"[DEBUG] local_dir: {local_dir!r}")
         print(f"[DEBUG] looking in: {student_dir!r}")
         try:
             import glob
-            
-            # 1. Dynamically find the files regardless of extension (.java, .cpp, etc.)
-            failed_paths = glob.glob(os.path.join(student_dir, "failed.*"))
-            accepted_paths = glob.glob(os.path.join(student_dir, "accepted.*"))
-            
-            if not failed_paths or not accepted_paths:
-                raise FileNotFoundError(f"Missing failed.* or accepted.* in {student_dir}")
-                
-            failed_path = failed_paths[0]
-            accepted_path = accepted_paths[0]
-            
-            failed_filename = os.path.basename(failed_path)
-            accepted_filename = os.path.basename(accepted_path)
-
-            with open(failed_path, "r", encoding="utf-8") as f:
-                failed_code = f.read()
-            with open(accepted_path, "r", encoding="utf-8") as f:
-                accepted_code = f.read()
-
-            # 2. Assign the dynamic filenames to the frontend viewer
-            student_files = {failed_filename: failed_code, accepted_filename: accepted_code}
-            if assignment_readme:
-                student_files["README.md"] = assignment_readme
-
+            import concurrent.futures
             from delta_generator_ut import generate_delta_pool
-            print(f"[start] Generating dynamic question pool for {github_username}...")
 
-            # 3. Pass the actual filenames into the generator 
-            _raw_pool = generate_delta_pool(
-                failed_filename, failed_code, 
-                accepted_filename, accepted_code, 
-                assignment_readme
-            )
-            
-            import json
-            import re
+            # Find all failed files across any subdirectories (or flat dir), cap at 3 problems
+            failed_paths = sorted(glob.glob(os.path.join(student_dir, "*", "failed.*")))
+            if not failed_paths:
+                failed_paths = sorted(glob.glob(os.path.join(student_dir, "failed.*")))
+            if not failed_paths:
+                raise FileNotFoundError(f"Missing failed.* in {student_dir}")
 
-            # 1. If it's a string, aggressively extract the JSON structure
-            if isinstance(_raw_pool, str):
-                _match = re.search(r'(\{.*\}|\[.*\])', _raw_pool, re.DOTALL)
-                if _match:
+            failed_paths = failed_paths[:3]
+
+            student_files = {"README.md": assignment_readme} if assignment_readme else {}
+
+            def process_pair(f_path):
+                f_dir = os.path.dirname(f_path)
+                a_paths = glob.glob(os.path.join(f_dir, "accepted.*"))
+                if not a_paths:
+                    return [], {}
+                a_path = a_paths[0]
+                
+                # Prefix filenames with their folder so the LLM/Frontend can tell them apart
+                rel_dir = os.path.basename(f_dir) if f_dir != student_dir else ""
+                f_key = os.path.join(rel_dir, os.path.basename(f_path)).replace("\\", "/")
+                a_key = os.path.join(rel_dir, os.path.basename(a_path)).replace("\\", "/")
+
+                with open(f_path, "r", encoding="utf-8") as f:
+                    f_code = f.read()
+                with open(a_path, "r", encoding="utf-8") as f:
+                    a_code = f.read()
+
+                # 1. Find the local README (*.md) for this specific problem
+                md_paths = glob.glob(os.path.join(f_dir, "*.md"))
+                problem_readme = ""
+                file_dict = {f_key: f_code, a_key: a_code}
+
+                if md_paths:
+                    md_path = md_paths[0]
+                    md_key = os.path.join(rel_dir, os.path.basename(md_path)).replace("\\", "/")
                     try:
-                        _raw_pool = json.loads(_match.group(1))
+                        with open(md_path, "r", encoding="utf-8") as f:
+                            problem_readme = f.read()
+                        file_dict[md_key] = problem_readme
                     except Exception:
                         pass
+                    
+                # 2. Run the LLM generator, feeding it the problem-specific README
+                raw_pool = generate_delta_pool(f_key, f_code, a_key, a_code, problem_readme)
+                
+                # Parse JSON (aggressive extraction)
+                import re
+                if isinstance(raw_pool, str):
+                    match = re.search(r'(\{.*\}|\[.*\])', raw_pool, re.DOTALL)
+                    if match:
+                        try:
+                            raw_pool = json.loads(match.group(1))
+                        except Exception:
+                            pass
+                if isinstance(raw_pool, dict):
+                    for val in raw_pool.values():
+                        if isinstance(val, list):
+                            raw_pool = val
+                            break
+                    else:
+                        raw_pool = [raw_pool]
+                if not isinstance(raw_pool, list):
+                    raw_pool = []
+                    
+                questions = []
+                for idx, q in enumerate(raw_pool):
+                    if isinstance(q, dict):
+                        # Ensure unique IDs and exact file keys per problem subfolder
+                        base_id = q.get("id", f"q{idx+1}")
+                        q["id"] = f"{rel_dir}_{base_id}" if rel_dir else base_id
+                        # 3. Tie the README (if present) + code files to the question's files list
+                        q["files"] = list(file_dict.keys())
+                        questions.append(q)
+
+                return questions, file_dict
+
+            print(f"[start] Generating dynamic question pool for {github_username} across {len(failed_paths)} problem(s)...")
             
-            # 2. If it parsed into a dictionary (e.g., {"questions": [...]}), extract the list
-            if isinstance(_raw_pool, dict):
-                for val in _raw_pool.values():
-                    if isinstance(val, list):
-                        _raw_pool = val
-                        break
-                else:
-                    _raw_pool = [_raw_pool]
-            
-            # 3. Enforce the final contract for QuestionPicker (List[Dict])
-            if not isinstance(_raw_pool, list):
-                _raw_pool = []
-            question_pool = [q for q in _raw_pool if isinstance(q, dict)]
+            question_pool = []
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                for q_list, file_dict in executor.map(process_pair, failed_paths):
+                    question_pool.extend(q_list)
+                    student_files.update(file_dict)
 
         except Exception as e:
             import traceback
             traceback.print_exc()
-            raise HTTPException(status_code=500, detail=f"Failed to generate delta pool: {e}")  
+            raise HTTPException(status_code=500, detail=f"Failed to generate delta pool: {e}")
     # --- END BYPASS ---
-
 
     # 3. Build exam context and initialise picker
     full_context = build_exam_context(assignment_readme, student_files)
@@ -1581,6 +1686,9 @@ def start_exam(
     db.commit()
     db.refresh(session)
 
+    if assignment_name == "austin-a":
+        _session_question_pools[session.session_id] = question_pool
+
     import hashlib as _hl
     print(f"[session:start] sid={session.session_id} github={github_username!r} "
           f"assignment={assignment_name!r} model={model_used!r} "
@@ -1656,7 +1764,11 @@ def submit_answer(
     # Snapshot reask state BEFORE calling examiner — used for injection and safety check
     is_reask_attempt    = bool(session.reask_pending)
 
-    session_question_pool, _ = _get_assignment_resources(session.assignment_name or "test-assignment")
+    if session.assignment_name == "austin-a" and session.session_id in _session_question_pools:
+        session_question_pool = _session_question_pools[session.session_id]
+    else:
+        session_question_pool, _ = _get_assignment_resources(session.assignment_name or "test-assignment")
+
     picker = QuestionPicker.from_state(session_question_pool, picker_state, silent=True)
 
     # 4. Log student answer to transcript
@@ -2342,6 +2454,32 @@ def submit_complaint(
 # POST /api/exam/preview
 # ---------------------------------------------------------------------------
 
+# @app.post("/api/exam/preview", response_model=PreviewResponse)
+# def exam_preview(body: PreviewRequest) -> PreviewResponse:
+#     """
+#     Return the student's submitted files for preview at the confirm screen,
+#     without creating a session.  Calls GitHub if the files are not yet cached.
+#     """
+#     github_username = body.github_username.strip()
+#     assignment_name = (body.assignment_name or os.environ.get("ASSIGNMENT_NAME", "test-assignment")).strip()
+
+#     is_qa = assignment_name in QA_ASSIGNMENTS
+#     if not is_qa:
+#         try:
+#             fetch_and_save_submission(github_username, assignment_name)
+#         except Exception:
+#             pass  # best-effort — return whatever is cached
+
+#     files = load_local_submission(github_username, assignment_name)
+#     try:
+#         _, assignment_readme = _get_assignment_resources(assignment_name)
+#         if assignment_readme:
+#             files = {"README.md": assignment_readme, **files}
+#     except HTTPException:
+#         pass  # assignment not on this server — skip README in preview
+#     return PreviewResponse(files=files, fetched=bool(files))
+
+#new ver:
 @app.post("/api/exam/preview", response_model=PreviewResponse)
 def exam_preview(body: PreviewRequest) -> PreviewResponse:
     """
@@ -2359,6 +2497,27 @@ def exam_preview(body: PreviewRequest) -> PreviewResponse:
             pass  # best-effort — return whatever is cached
 
     files = load_local_submission(github_username, assignment_name)
+
+    # --- UT AUSTIN BYPASS FOR PREVIEW ---
+    if assignment_name == "austin-a":
+        local_dir = os.environ.get("LOCAL_SUBMISSIONS_DIR", "")
+        student_dir = os.path.join(local_dir, github_username)
+        import glob
+        
+        # Scan for failed, accepted, and markdown files across all subdirectories
+        for ext in ["failed.*", "accepted.*", "*.md"]:
+            paths = glob.glob(os.path.join(student_dir, "*", ext)) + glob.glob(os.path.join(student_dir, ext))
+            for path in paths:
+                f_dir = os.path.dirname(path)
+                rel_dir = os.path.basename(f_dir) if f_dir != student_dir else ""
+                key = os.path.join(rel_dir, os.path.basename(path)).replace("\\", "/")
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        files[key] = f.read()
+                except Exception:
+                    pass   
+    # --- END BYPASS ---
+
     try:
         _, assignment_readme = _get_assignment_resources(assignment_name)
         if assignment_readme:
@@ -2366,7 +2525,6 @@ def exam_preview(body: PreviewRequest) -> PreviewResponse:
     except HTTPException:
         pass  # assignment not on this server — skip README in preview
     return PreviewResponse(files=files, fetched=bool(files))
-
 
 # ---------------------------------------------------------------------------
 # GET /api/exam/lookup/{github_username}
@@ -4396,7 +4554,6 @@ def get_dashboard_results(db: DBSession = Depends(get_db)):
     from sqlalchemy import text
     import json
 
-    # Bypass ORM model instantiation to prevent crashes from malformed datetimes in old rows
     query = text("SELECT * FROM sessions WHERE status = 'graded' ORDER BY start_time DESC")
     rows = db.execute(query).mappings().all()
 
@@ -4425,23 +4582,24 @@ def get_dashboard_results(db: DBSession = Depends(get_db)):
                 
             role = str(turn.get("role", "")).lower()
             raw_content = turn.get("content")
-            
-            # If the LLM returned a stringified JSON block, parse it
             content = _safe_json(raw_content) if isinstance(raw_content, str) and raw_content.strip().startswith("{") else raw_content
 
             if role == "examiner":
-                q_text = None
                 if isinstance(content, dict):
-                    # Skip the final sign-off banner
-                    if content.get("action") == "FINISH_EXAM":
-                        continue
-                    q_text = content.get("questionText")
-                elif isinstance(content, str):
-                    q_text = content
+                    eval_data = content.get("internalEvaluation")
+                    if eval_data and qa_pairs and "evaluation" not in qa_pairs[-1]:
+                        qa_pairs[-1]["evaluation"] = {
+                            "score": eval_data.get("understandingScore"),
+                            "authorship": eval_data.get("authorshipConfidence"),
+                            "notes": eval_data.get("notes", "")
+                        }
 
+                    if content.get("action") in ("FINISH_EXAM", "END_EXAM_DISTRESS"):
+                        continue
+
+                q_text = content.get("questionText") if isinstance(content, dict) else (content if isinstance(content, str) else None)
                 if not q_text:
                     q_text = turn.get("questionText")
-                    
                 if q_text:
                     pending_question = str(q_text)
 
@@ -4461,15 +4619,18 @@ def get_dashboard_results(db: DBSession = Depends(get_db)):
                 pending_question = None
 
         final_grade = _safe_json(s.get("final_grade")) or {}
-        score = "N/A"
+        sol_score = None
+        delta_score = None
         if isinstance(final_grade, dict):
-            score = final_grade.get("oralDefenseScore") or final_grade.get("finalWeightedGrade", "N/A")
+            sol_score = final_grade.get("solutionUnderstandingScore")
+            delta_score = final_grade.get("deltaUnderstandingScore")
 
         results.append({
             "session_id": str(s.get("session_id")),
             "username": str(s.get("github_username")),
             "assignment": str(s.get("assignment_name") or "austin-a"),
-            "score": score,
+            "solution_score": sol_score,
+            "delta_score": delta_score,
             "report": str(s.get("professor_report") or ""),
             "qa_pairs": qa_pairs
         })
