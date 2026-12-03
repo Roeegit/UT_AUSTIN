@@ -20,7 +20,7 @@ def generate_delta_pool(failed_name: str, failed_code: str, accepted_name: str, 
     )
 
     response = client.messages.create(
-        model="claude-sonnet-4-5-20250929",
+        model="claude-sonnet-5",
         max_tokens=4000,
         system=system_prompt,
         messages=[{"role": "user", "content": user_content}]
