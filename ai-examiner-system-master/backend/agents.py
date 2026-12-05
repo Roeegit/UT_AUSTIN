@@ -215,6 +215,12 @@ def _block_to_dict(block) -> dict:
     elif block.type == "tool_result":
         d["tool_use_id"] = block.tool_use_id
         d["content"] = block.content
+    elif block.type == "thinking":
+        d["thinking"] = block.thinking
+        if getattr(block, "signature", None) is not None:
+            d["signature"] = block.signature
+    elif block.type == "redacted_thinking":
+        d["data"] = block.data
     return d
 
 
@@ -500,7 +506,7 @@ def call_agent(
         try:
             response = client.messages.create(
                 model=current_model,
-                max_tokens=8169,
+                max_tokens=16000,
                 system=[{
                     "type": "text",
                     "text": system_prompt,

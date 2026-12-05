@@ -599,7 +599,11 @@ def _get_assignment_resources(assignment_name: str) -> tuple:
     return _assignment_cache[assignment_name]
 
 
-def _resolve_action_file(action_file: str | None, assignment_name: str) -> str | None:
+def _resolve_action_file(
+    action_file: str | None,
+    assignment_name: str,
+    student_files: dict | None = None,
+) -> str | None:
     """
     The examiner often outputs just the basename (e.g. 'pre_rate_limiter.sh') instead of the
     full path ('.claude/hooks/pre_rate_limiter.sh'). Resolve to the matching full path so the
@@ -607,7 +611,7 @@ def _resolve_action_file(action_file: str | None, assignment_name: str) -> str |
     """
     if not action_file:
         return action_file
-    expected = ASSIGNMENT_FILES.get(assignment_name, STUDENT_FILES)
+    expected = list(student_files.keys()) if student_files else ASSIGNMENT_FILES.get(assignment_name, STUDENT_FILES)
     if action_file in expected:
         return action_file
     basename = action_file.replace("\\", "/").split("/")[-1]
@@ -1613,7 +1617,7 @@ def start_exam(
     question_number = max(1, min(examiner_json.get("questionNumber", 1), 3))
     action_params   = examiner_json.get("actionParameters") or {}
     action          = examiner_json.get("action")
-    action_file     = _resolve_action_file(action_params.get("fileName"), assignment_name)
+    action_file     = _resolve_action_file(action_params.get("fileName"), assignment_name, student_files)
     action_code_line = action_params.get("codeLine")
 
     # Build initial transcript entry
@@ -1662,13 +1666,17 @@ def start_exam(
     # --------------------------------
 
     # 6. Persist session
+    _initial_picker_state = picker.to_state()
+    if assignment_name == "austin-a":
+        _initial_picker_state["_dynamic_pool"] = question_pool
+
     session = ExamSession(
         github_username     = github_username,
         start_time          = datetime.utcnow(),
         status              = "in-progress",
         transcript          = json.dumps(transcript, ensure_ascii=False),
         examiner_messages   = json.dumps(serialize_messages(examiner_messages), ensure_ascii=False),
-        picker_state        = json.dumps(picker.to_state(), ensure_ascii=False),
+        picker_state        = json.dumps(_initial_picker_state, ensure_ascii=False),
         pending_tool_use_id = tool_use_id,
         turn                = 1,
         session_seed        = session_seed,
@@ -1764,7 +1772,10 @@ def submit_answer(
     # Snapshot reask state BEFORE calling examiner — used for injection and safety check
     is_reask_attempt    = bool(session.reask_pending)
 
-    if session.assignment_name == "austin-a" and session.session_id in _session_question_pools:
+    _persisted_pool = picker_state.pop("_dynamic_pool", None)
+    if _persisted_pool is not None:
+        session_question_pool = _persisted_pool
+    elif session.assignment_name == "austin-a" and session.session_id in _session_question_pools:
         session_question_pool = _session_question_pools[session.session_id]
     else:
         session_question_pool, _ = _get_assignment_resources(session.assignment_name or "test-assignment")
@@ -1819,7 +1830,8 @@ def submit_answer(
     question_number = max(1, min(examiner_json.get("questionNumber", turn), 3))
     switch_granted  = examiner_json.get("switchGranted", False)
     action_params   = examiner_json.get("actionParameters") or {}
-    action_file     = _resolve_action_file(action_params.get("fileName"), session.assignment_name or "test-assignment")
+    _sf_ctx = json.loads(session.student_files_context) if (session.student_files_context or "").startswith("{") else None
+    action_file     = _resolve_action_file(action_params.get("fileName"), session.assignment_name or "test-assignment", _sf_ctx)
     action_code_line = action_params.get("codeLine")
 
     print(
@@ -2018,7 +2030,10 @@ def submit_answer(
     # Persist updated state
     session.transcript          = json.dumps(transcript, ensure_ascii=False)
     session.examiner_messages   = json.dumps(serialize_messages(examiner_messages), ensure_ascii=False)
-    session.picker_state        = json.dumps(picker.to_state(), ensure_ascii=False)
+    _updated_picker_state = picker.to_state()
+    if session.assignment_name == "austin-a":
+        _updated_picker_state["_dynamic_pool"] = session_question_pool
+    session.picker_state        = json.dumps(_updated_picker_state, ensure_ascii=False)
     session.pending_tool_use_id = tool_use_id
     # Only advance the turn counter when no switch was granted.
     # A switch means the student stays on the same question number — session.turn stays put,
