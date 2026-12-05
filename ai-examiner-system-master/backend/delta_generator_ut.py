@@ -3,50 +3,108 @@ import re
 import json
 import anthropic
 
-DELTA_POOL_TOOL = {
-    "name": "submit_delta_pool",
-    "description": "Submit the 4 generated oral exam questions grounded in the student's failed and accepted submissions.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "questions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "files": {"type": "array", "items": {"type": "string"}},
-                        "focus": {"type": "string"},
-                        "dimension": {
-                            "type": "string",
-                            "enum": ["solution_understanding", "mistake_and_correction"],
-                        },
-                        "difficulty": {
-                            "type": "string",
-                            "enum": ["easy", "medium", "hard"],
-                        },
-                        "anchor": {"type": "string"},
-                        "examiner_notes": {"type": "string"},
-                        "bad_versions_to_avoid": {"type": "string"},
-                        "conflicts_with": {"type": "array", "items": {"type": "string"}},
-                    },
-                    "required": [
-                        "id",
-                        "files",
-                        "focus",
-                        "dimension",
-                        "difficulty",
-                        "anchor",
-                        "examiner_notes",
-                        "bad_versions_to_avoid",
-                        "conflicts_with",
-                    ],
-                },
-            }
-        },
-        "required": ["questions"],
-    },
-}
+
+def _parse_json_relaxed(raw_text: str):
+    text = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+                return obj
+            except json.JSONDecodeError:
+                continue
+
+    raise ValueError(f"Could not parse JSON from delta generator output: {text[:300]!r}")
+
+
+def _normalize_questions(parsed, default_files: list[str]) -> list[dict]:
+    if isinstance(parsed, str):
+        parsed = _parse_json_relaxed(parsed)
+
+    raw_items = None
+    if isinstance(parsed, list):
+        raw_items = parsed
+    elif isinstance(parsed, dict):
+        if "questions" in parsed:
+            val = parsed["questions"]
+            if isinstance(val, str):
+                val = _parse_json_relaxed(val)
+            if isinstance(val, list):
+                raw_items = val
+        if raw_items is None:
+            for val in parsed.values():
+                if isinstance(val, list):
+                    raw_items = val
+                    break
+                if isinstance(val, str):
+                    try:
+                        decoded = _parse_json_relaxed(val)
+                        if isinstance(decoded, list):
+                            raw_items = decoded
+                            break
+                    except Exception:
+                        pass
+        if raw_items is None and ("focus" in parsed or "topic" in parsed):
+            raw_items = [parsed]
+
+    if not isinstance(raw_items, list):
+        return []
+
+    valid_questions: list[dict] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, str):
+            try:
+                item = _parse_json_relaxed(item)
+            except Exception:
+                continue
+        if not isinstance(item, dict):
+            continue
+
+        focus = str(item.get("focus") or item.get("topic") or item.get("question") or "").strip()
+        if not focus:
+            continue
+
+        difficulty = str(item.get("difficulty") or "medium").strip().lower()
+        if difficulty not in ("easy", "medium", "hard"):
+            difficulty = "medium"
+
+        dimension = str(item.get("dimension") or "solution_understanding").strip().lower()
+        if dimension not in ("solution_understanding", "mistake_and_correction"):
+            dimension = "solution_understanding"
+
+        files = item.get("files")
+        if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+            files = list(default_files)
+
+        conflicts = item.get("conflicts_with")
+        if not isinstance(conflicts, list):
+            conflicts = []
+        else:
+            conflicts = [str(c) for c in conflicts if c]
+
+        valid_questions.append({
+            "id": str(item.get("id") or f"q{idx + 1}_{difficulty}"),
+            "files": files,
+            "focus": focus,
+            "dimension": dimension,
+            "difficulty": difficulty,
+            "anchor": str(item.get("anchor") or ""),
+            "examiner_notes": str(item.get("examiner_notes") or ""),
+            "bad_versions_to_avoid": str(item.get("bad_versions_to_avoid") or ""),
+            "conflicts_with": conflicts,
+        })
+
+    return valid_questions
 
 
 def generate_delta_pool(failed_name: str, failed_code: str, accepted_name: str, accepted_code: str, readme: str) -> dict:
@@ -66,22 +124,30 @@ def generate_delta_pool(failed_name: str, failed_code: str, accepted_name: str, 
         f"[{accepted_name.upper()}]\n{accepted_code}"
     )
 
-    response = client.messages.create(
-        model="claude-sonnet-5",
-        max_tokens=16000,
-        system=system_prompt,
-        messages=[{"role": "user", "content": user_content}],
-        tools=[DELTA_POOL_TOOL],
-        tool_choice={"type": "tool", "name": "submit_delta_pool"},
-    )
+    last_error = None
+    for attempt in range(2):
+        response = client.messages.create(
+            model="claude-sonnet-5",
+            max_tokens=16000,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_content}],
+        )
 
-    for block in response.content:
-        if getattr(block, "type", None) == "tool_use" and isinstance(block.input, dict):
-            return block.input
+        text_parts = [b.text for b in response.content if getattr(b, "type", None) == "text"]
+        raw_text = "\n".join(text_parts).strip()
 
-    text_parts = [b.text for b in response.content if getattr(b, "type", None) == "text"]
-    raw_text = "\n".join(text_parts).strip()
-    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-    if match:
-        return json.loads(match.group(0))
-    return json.loads(raw_text)
+        try:
+            parsed = _parse_json_relaxed(raw_text)
+            questions = _normalize_questions(parsed, [failed_name, accepted_name])
+            print(
+                f"[delta_generator] {failed_name}: attempt={attempt + 1} "
+                f"stop_reason={response.stop_reason} questions={len(questions)}"
+            )
+            if questions:
+                return {"questions": questions}
+            last_error = f"0 valid questions extracted from output: {raw_text[:300]!r}"
+        except Exception as exc:
+            last_error = f"{exc} (stop_reason={response.stop_reason})"
+            print(f"[delta_generator] {failed_name}: attempt={attempt + 1} parse failed: {last_error}")
+
+    raise ValueError(f"Delta generator failed for {failed_name}: {last_error}")

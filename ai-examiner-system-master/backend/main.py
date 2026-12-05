@@ -967,10 +967,13 @@ def run_grader_background(session_id: str) -> None:
         grading_breakdown = compute_final_grade(oral_score, static_score, sol_score, delta_score)
 
         # ── Phase 2: Fetch id.txt from repo ────────────────────────────────────
-        id_content, id_error = fetch_id_file(
-            session.github_username or "",
-            session.assignment_name or "test-assignment",
-        )
+        if _assignment in QA_ASSIGNMENTS:
+            id_content, id_error = None, "404"
+        else:
+            id_content, id_error = fetch_id_file(
+                session.github_username or "",
+                session.assignment_name or "test-assignment",
+            )
         numeric_student_id, full_id_from_repo, id_status, id_detail = _parse_id_txt(
             id_content, id_error
         )
