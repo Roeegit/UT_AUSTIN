@@ -383,10 +383,10 @@ ASSIGNMENT_README_PATH    = os.path.join(_ASSIGN_DIR, f"{ASSIGNMENT_NAME}_readme
 # (`{assignment}_question_pool.json`), not from a module-level constant.
 
 # ── Models ───────────────────────────────────────────────────────────────────
-EXAMINER_MODEL            = "claude-opus-5"
-GRADER_MODEL              = "claude-opus-5"
-CODE_REVIEWER_MODEL       = "claude-opus-5"
-ANTHROPIC_FALLBACK_MODEL  = "claude-sonnet-5"
+EXAMINER_MODEL            = "claude-opus-5-5"
+GRADER_MODEL              = "claude-opus-5-5"
+CODE_REVIEWER_MODEL       = "claude-opus-5-5"
+ANTHROPIC_FALLBACK_MODEL  = "claude-sonnet-5-5"
 GEMINI_FALLBACK_MODEL     = "gemini-3.8-flash"   # requires GEMINI_API_KEY + google-generativeai
 
 # Debug flags — flip these for cheaper/faster testing runs

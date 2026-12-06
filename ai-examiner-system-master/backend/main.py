@@ -695,10 +695,14 @@ def _examiner_prompt_for_language(base_prompt: str, language: str) -> str:
     return prompt
 
 
-def _get_anthropic_client() -> anthropic.Anthropic:
+def _get_anthropic_client():
+    vertex_project = os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID")
+    if vertex_project:
+        vertex_region = os.environ.get("CLOUD_ML_REGION", "global")
+        return anthropic.AnthropicVertex(project_id=vertex_project, region=vertex_region)
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not set in environment.")
+        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY or ANTHROPIC_VERTEX_PROJECT_ID not set.")
     return anthropic.Anthropic(api_key=api_key)
 
 

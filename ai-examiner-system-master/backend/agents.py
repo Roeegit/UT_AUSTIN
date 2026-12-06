@@ -507,14 +507,20 @@ def call_agent(
             response = client.messages.create(
                 model=current_model,
                 max_tokens=16000,
-                system=[{
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }],
+                system=[
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {
+                        "type": "text",
+                        "text": f"IMPORTANT: You MUST respond by calling the `{tool['name']}` tool. Do not reply with plain text.",
+                    },
+                ],
                 messages=messages,
                 tools=[tool],
-                tool_choice={"type": "tool", "name": tool["name"]},
+                tool_choice={"type": "auto"},
             )
 
             # --- DEBUG 2: EXAMINE THE EXACT INCOMING RESPONSE ---

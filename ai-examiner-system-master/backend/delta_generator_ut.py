@@ -112,11 +112,17 @@ def generate_delta_pool(failed_name: str, failed_code: str, accepted_name: str, 
     with open(prompt_path, "r", encoding="utf-8") as f:
         system_prompt = f.read()
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID")
-    headers = {"anthropic-workspace-id": workspace_id} if workspace_id else None
-
-    client = anthropic.Anthropic(api_key=api_key, default_headers=headers)
+    vertex_project = os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID")
+    if vertex_project:
+        vertex_region = os.environ.get("CLOUD_ML_REGION", "global")
+        client = anthropic.AnthropicVertex(project_id=vertex_project, region=vertex_region)
+        delta_model = "claude-sonnet-5-5"
+    else:
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+        headers = {"anthropic-workspace-id": workspace_id} if workspace_id else None
+        client = anthropic.Anthropic(api_key=api_key, default_headers=headers)
+        delta_model = "claude-sonnet-5"
 
     user_content = (
         f"[PROBLEM DESCRIPTION]\n{readme}\n\n"
@@ -127,7 +133,7 @@ def generate_delta_pool(failed_name: str, failed_code: str, accepted_name: str, 
     last_error = None
     for attempt in range(2):
         response = client.messages.create(
-            model="claude-sonnet-5",
+            model=delta_model,
             max_tokens=16000,
             system=system_prompt,
             messages=[{"role": "user", "content": user_content}],
